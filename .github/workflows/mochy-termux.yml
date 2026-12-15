@@ -64,7 +64,8 @@ jobs:
             echo "shm -> memfd: $(basename "$dir")"
           done
 
-          cargo build --release --bin mochy-native
+          sed -i 's/libc::ioctl(fd, REQUEST,/libc::ioctl(fd, REQUEST as _,/' vendor/alsa*/src/direct/ffi.rs
+          cargo build --release --keep-going --bin mochy-native
           mkdir -p "$WORK/out"
           cp target/release/mochy-native "$WORK/out/"
           FIM_DO_BUILD
