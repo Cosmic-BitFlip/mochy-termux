@@ -1,0 +1,90 @@
+name: Mochy para Termux
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ryukeicii/Mochy-Desktop
+          path: work/src
+
+      - name: Compilar dentro do Termux
+        run: |
+          cat > work/build.sh <<'FIM_DO_BUILD'
+          set -eo pipefail
+          WORK=/work
+          apt-get update
+          apt-get -y -o Dpkg::Options::=--force-confnew upgrade
+          pkg install -y x11-repo
+          pkg install -y rust clang binutils pkg-config perl tar libwayland libxkbcommon fontconfig alsa-lib
+          cd "$WORK/src/native"
+
+          # baixa as dependências para dentro do projeto, para poder alterá-las
+          rm -rf vendor .cargo
+          mkdir -p .cargo
+          cargo vendor --locked vendor > .cargo/config.toml
+
+          # fontes do sistema Android (CJK e emoji) continuam sendo carregadas
+          perl -0pi -e 's/#\[cfg\(target_os = "android"\)\](\s*fonts\.db_mut\(\)\.load_fonts_dir\("\/system\/fonts"\))/#[cfg(unix)]$1/' src/gfx/text.rs
+
+          # no código do app: desliga o caminho de APK e liga o de Linux (MPRIS, bandeja etc.)
+          find src ../core/src Cargo.toml ../core/Cargo.toml -type f -print0 |
+            xargs -0 perl -pi -e 's/(target_os\s*=\s*\\?")android(\\?")/${1}apk_off${2}/g; s/(target_os\s*=\s*\\?")linux(\\?")/${1}android${2}/g'
+
+          # nas libs de janela, GPU, áudio e clipboard: desliga Android e liga os caminhos de Linux
+          # (nunca aplicar em libc e afins, quebraria tudo)
+          for dir in vendor/*/; do
+            name="$(basename "$dir")"
+            if [[ "$name" =~ ^(winit|wgpu(-[a-z-]+)?|naga|ash|arboard|rfd|cpal|alsa|fontdb|cosmic-text|wayland-(sys|backend|client)|smithay-client-toolkit|calloop|xkbcommon-dl)(-[0-9].*)?$ ]]; then
+              find "$dir" -type f \( -name '*.rs' -o -name Cargo.toml \) -print0 |
+                xargs -0 perl -pi -e 's/(target_os\s*=\s*\\?")android(\\?")/${1}apk_off${2}/g; s/(target_os\s*=\s*\\?")linux(\\?")/${1}android${2}/g'
+              # sem isso o cargo recusa crates modificadas
+              perl -pi -e 's/"files":\{[^}]*\}/"files":{}/' "$dir/.cargo-checksum.json"
+              echo "patch: $name"
+            fi
+          done
+
+          # Android não tem shm_open (rustix::shm): troca pelo memfd nas libs que usam
+          cat > "$WORK/shm.pl" <<'PERL'
+          s/^[ \t]*use rustix::shm\b[^;]*;\n//mg;
+          s{(use rustix::\{.*?\};)}{ my $u = $1; $u =~ s/\bshm::\{[^{}]*\},?\s*//g; $u =~ s/\bshm(::\w+)?\s*,\s*//g; $u =~ s/,\s*shm(::\w+)?(?=\s*\})//g; $u }ges;
+          s{fn create_shm_fd\(\)\s*->\s*([^\{]+?)\s*(\{(?:[^\{\}]++|(?2))*\})}{fn create_shm_fd() -> $1 {
+            Ok(rustix::fs::memfd_create("mochy-shm", rustix::fs::MemfdFlags::CLOEXEC)?)
+          }}g;
+          PERL
+          for dir in vendor/*/; do
+            [[ "$(basename "$dir")" =~ ^(rustix|libc)(-[0-9].*)?$ ]] && continue
+            files=$(grep -rlE --include='*.rs' 'fn create_shm_fd' "$dir" || true)
+            [ -n "$files" ] || continue
+            perl -0pi "$WORK/shm.pl" $files
+            perl -pi -e 's/"files":\{[^}]*\}/"files":{}/' "$dir/.cargo-checksum.json"
+            echo "shm -> memfd: $(basename "$dir")"
+          done
+
+          cargo build --release --bin mochy-native
+          mkdir -p "$WORK/out"
+          cp target/release/mochy-native "$WORK/out/"
+          FIM_DO_BUILD
+          cat > work/mochy.sh <<'FIM'
+          #!/data/data/com.termux/files/usr/bin/bash
+          pulseaudio --start --exit-idle-time=-1 --load="module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1"
+          export FONTCONFIG_FILE="$PREFIX/etc/fonts/fonts.conf"
+          [ -f "$PREFIX/etc/asound.conf" ] || printf 'pcm.!default { type pulse }\nctl.!default { type pulse }\n' > "$PREFIX/etc/asound.conf"
+          exec "$(dirname "$(readlink -f "$0")")/mochy-native" "$@"
+          FIM
+          chmod -R a+rwX work
+          docker run --rm --privileged -v "$PWD/work:/work" termux/termux-docker:aarch64 bash /work/build.sh
+
+      - name: Empacotar
+        run: |
+          cp work/mochy.sh work/out/
+          chmod +x work/out/*
+          tar -C work/out -czf mochy-termux.tar.gz mochy-native mochy.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mochy-termux
+          path: mochy-termux.tar.gz
