@@ -81,6 +81,7 @@ jobs:
 
       - name: Empacotar
         run: |
+          sudo chown -R "$USER" work/out
           cp work/mochy.sh work/out/
           chmod +x work/out/*
           tar -C work/out -czf mochy-termux.tar.gz mochy-native mochy.sh
