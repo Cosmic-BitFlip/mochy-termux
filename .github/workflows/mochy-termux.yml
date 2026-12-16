@@ -1,5 +1,7 @@
 name: Mochy para Termux
 on: workflow_dispatch
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -22,10 +24,15 @@ jobs:
           pkg install -y rust clang binutils pkg-config perl tar libwayland libxkbcommon fontconfig alsa-lib
           cd "$WORK/src/native"
 
+          # liga o backend OpenGL ES do wgpu (o Vulkan do Termux nao tem driver de GPU)
+          sed -i 's/"vulkan", "dx12"\]/"vulkan", "dx12", "gles"]/' Cargo.toml
+          grep -n '"gles"' Cargo.toml
+
           # baixa as dependências para dentro do projeto, para poder alterá-las
+          # (sem --locked: o gles traz crates novas que ainda nao estao no Cargo.lock)
           rm -rf vendor .cargo
           mkdir -p .cargo
-          cargo vendor --locked vendor > .cargo/config.toml
+          cargo vendor vendor > .cargo/config.toml
 
           # fontes do sistema Android (CJK e emoji) continuam sendo carregadas
           perl -0pi -e 's/#\[cfg\(target_os = "android"\)\](\s*fonts\.db_mut\(\)\.load_fonts_dir\("\/system\/fonts"\))/#[cfg(unix)]$1/' src/gfx/text.rs
@@ -38,7 +45,7 @@ jobs:
           # (nunca aplicar em libc e afins, quebraria tudo)
           for dir in vendor/*/; do
             name="$(basename "$dir")"
-            if [[ "$name" =~ ^(winit|wgpu(-[a-z-]+)?|naga|ash|arboard|rfd|cpal|alsa|fontdb|cosmic-text|wayland-(sys|backend|client)|smithay-client-toolkit|calloop|xkbcommon-dl)(-[0-9].*)?$ ]]; then
+            if [[ "$name" =~ ^(winit|wgpu(-[a-z-]+)?|naga|ash|glow|khronos-egl|arboard|rfd|cpal|alsa|fontdb|cosmic-text|wayland-(sys|backend|client)|smithay-client-toolkit|calloop|xkbcommon-dl)(-[0-9].*)?$ ]]; then
               find "$dir" -type f \( -name '*.rs' -o -name Cargo.toml \) -print0 |
                 xargs -0 perl -pi -e 's/(target_os\s*=\s*\\?")android(\\?")/${1}apk_off${2}/g; s/(target_os\s*=\s*\\?")linux(\\?")/${1}android${2}/g'
               # sem isso o cargo recusa crates modificadas
@@ -65,7 +72,11 @@ jobs:
           done
 
           sed -i 's/libc::ioctl(fd, REQUEST,/libc::ioctl(fd, REQUEST as _,/' vendor/alsa*/src/direct/ffi.rs
-          cargo build --release --keep-going --bin mochy-native
+          if ! cargo build --release --keep-going --bin mochy-native 2>&1 | tee "$WORK/build.log"; then
+            echo "=== ERROS ==="
+            grep -E '^error' -A8 "$WORK/build.log" | head -150
+            exit 1
+          fi
           mkdir -p "$WORK/out"
           cp target/release/mochy-native "$WORK/out/"
           FIM_DO_BUILD
@@ -74,19 +85,50 @@ jobs:
           pulseaudio --start --exit-idle-time=-1 --load="module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1"
           export FONTCONFIG_FILE="$PREFIX/etc/fonts/fonts.conf"
           [ -f "$PREFIX/etc/asound.conf" ] || printf 'pcm.!default { type pulse }\nctl.!default { type pulse }\n' > "$PREFIX/etc/asound.conf"
+          L="$PREFIX/lib"
+          [ -e "$L/libwayland-egl.so.1" ] || [ ! -e "$L/libwayland-egl.so" ] || ln -s libwayland-egl.so "$L/libwayland-egl.so.1"
+          [ -e "$L/libEGL.so.1" ] || [ ! -e "$L/libEGL.so" ] || ln -s libEGL.so "$L/libEGL.so.1"
+          if [ "${GALLIUM_DRIVER:-virpipe}" = virpipe ] && ! pgrep -f virgl_test_server_android >/dev/null 2>&1; then
+            (virgl_test_server_android >/dev/null 2>&1 &)
+            sleep 1
+          fi
+          export GALLIUM_DRIVER="${GALLIUM_DRIVER:-virpipe}"
+          export WGPU_BACKEND="${WGPU_BACKEND:-gl}"
           exec "$(dirname "$(readlink -f "$0")")/mochy-native" "$@"
           FIM
           chmod -R a+rwX work
           docker run --rm --privileged -v "$PWD/work:/work" termux/termux-docker:aarch64 bash /work/build.sh
 
+      - name: Coletar log
+        if: always()
+        run: |
+          sudo chown -R "$USER" work || true
+          mkdir -p out
+          cp work/build.log out/build.log 2>/dev/null || true
+          (sed -n '/=== ERROS ===/,$p' out/build.log; echo ---; tail -40 out/build.log) > out/erros.txt 2>/dev/null || true
+
       - name: Empacotar
         run: |
-          sudo chown -R "$USER" work/out
           cp work/mochy.sh work/out/
           chmod +x work/out/*
           tar -C work/out -czf mochy-termux.tar.gz mochy-native mochy.sh
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: mochy-termux
-          path: mochy-termux.tar.gz
+          path: |
+            mochy-termux.tar.gz
+            out/
+
+      - name: Release
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete log -y --cleanup-tag || true
+          gh release create log out/erros.txt --title log --notes log --prerelease || true
+          if [ -f mochy-termux.tar.gz ]; then
+            gh release delete latest -y --cleanup-tag || true
+            gh release create latest mochy-termux.tar.gz --title "Mochy (Termux aarch64)" --notes "build automatico"
+          fi
