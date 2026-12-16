@@ -15,14 +15,62 @@ jobs:
 
       - name: Compilar dentro do Termux
         run: |
+          cat > work/display.patch <<'FIM_PATCH'
+          diff -ruN a/src/gfx/mod.rs b/src/gfx/mod.rs
+          --- a/src/gfx/mod.rs
+          +++ b/src/gfx/mod.rs
+          @@ -122,8 +122,12 @@
+           }
+           
+           // builds one isolated backend instance and defaults dx12 to windows builtin fxc so stray dxcompiler dlls on path never break startup
+          -fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
+          -    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+          +fn instance_for(backends: wgpu::Backends, display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+          +    // the real display handle lets the gles backend use the wayland/x11 egl platform instead of surfaceless
+          +    let mut desc = match display {
+          +        Some(d) => wgpu::InstanceDescriptor::new_with_display_handle_from_env(d),
+          +        None => wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+          +    };
+               desc.backends = backends;
+               desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc.with_env();
+               wgpu::Instance::new(desc)
+          @@ -148,13 +152,13 @@
+               // opens a window surface and gpu together, falling through backends cleanly when a driver or virtual display adapter refuses
+               pub fn open_window<W>(window: W, prefs: &GpuPrefs, log: Arc<dyn Fn(&str) + Send + Sync>) -> Result<(Self, wgpu::Surface<'static>), String>
+               where
+          -        W: Into<wgpu::SurfaceTarget<'static>> + Clone,
+          +        W: Into<wgpu::SurfaceTarget<'static>> + Clone + wgpu::wgt::WgpuHasDisplayHandle + 'static,
+               {
+                   let requested = prefs.backends.or_else(|| wgpu::Backends::from_env().filter(|b| !b.is_empty()));
+                   let attempts = gpu_attempts(cfg!(target_os = "windows"), requested, wgpu::PowerPreference::from_env(), prefs.software);
+                   let mut last_err = String::from("No compatible graphics adapter found.");
+                   for attempt in attempts {
+          -            let instance = instance_for(attempt.backends);
+          +            let instance = instance_for(attempt.backends, Some(Box::new(window.clone())));
+                       let surface = match instance.create_surface(window.clone()) {
+                           Ok(s) => s,
+                           Err(e) => {
+          @@ -206,7 +210,7 @@
+                   let attempts = gpu_attempts(cfg!(target_os = "windows"), requested, wgpu::PowerPreference::from_env(), prefs.software);
+                   let mut last_err = String::from("No compatible graphics adapter found.");
+                   for attempt in attempts {
+          -            let instance = instance_for(attempt.backends);
+          +            let instance = instance_for(attempt.backends, None);
+                       let adapter = match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                           power_preference: attempt.power,
+                           force_fallback_adapter: attempt.fallback,
+          FIM_PATCH
           cat > work/build.sh <<'FIM_DO_BUILD'
           set -eo pipefail
           WORK=/work
           apt-get update
           apt-get -y -o Dpkg::Options::=--force-confnew upgrade
           pkg install -y x11-repo
-          pkg install -y rust clang binutils pkg-config perl tar libwayland libxkbcommon fontconfig alsa-lib
+          pkg install -y rust clang binutils pkg-config perl tar patch dpkg libwayland libxkbcommon fontconfig alsa-lib
           cd "$WORK/src/native"
+
+          # entrega o display handle da janela ao wgpu (sem isso o EGL cai no surfaceless e rejeita a GPU)
+          patch -p1 < "$WORK/display.patch"
 
           # liga o backend OpenGL ES do wgpu (o Vulkan do Termux nao tem driver de GPU)
           sed -i 's/"vulkan", "dx12"\]/"vulkan", "dx12", "gles"]/' Cargo.toml
@@ -78,11 +126,33 @@ jobs:
             exit 1
           fi
           mkdir -p "$WORK/out"
+          strip --strip-unneeded target/release/mochy-native || true
           cp target/release/mochy-native "$WORK/out/"
+
+          # monta o .deb para instalar com apt
+          P=/data/data/com.termux/files/usr
+          D="$WORK/deb"
+          VER="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
+          rm -rf "$D"
+          mkdir -p "$D/DEBIAN" "$D$P/bin" "$D$P/libexec/mochy" "$D$P/share/applications" "$D$P/share/pixmaps"
+          cp target/release/mochy-native "$D$P/libexec/mochy/mochy-native"
+          sed 's#^exec .*#exec "$PREFIX/libexec/mochy/mochy-native" "$@"#' "$WORK/mochy.sh" > "$D$P/bin/mochy"
+          cp assets/app-icons/icon.png "$D$P/share/pixmaps/mochy.png"
+          printf '[Desktop Entry]\nType=Application\nName=Mochy\nComment=Music player\nExec=mochy\nIcon=mochy\nCategories=AudioVideo;Audio;Player;\n' > "$D$P/share/applications/mochy.desktop"
+          chmod 755 "$D$P/bin/mochy" "$D$P/libexec/mochy/mochy-native"
+          DEPS=""
+          for n in libwayland libxkbcommon fontconfig alsa-lib alsa-plugins pulseaudio mesa libglvnd virglrenderer-android; do
+            if apt-cache show "$n" >/dev/null 2>&1; then DEPS="$DEPS, $n"; fi
+          done
+          DEPS="${DEPS#, }"
+          printf 'Package: mochy\nVersion: %s\nArchitecture: aarch64\nMaintainer: mochy-termux\nDepends: %s\nDescription: Mochy Desktop (build Termux, GPU via VirGL)\n' "$VER" "$DEPS" > "$D/DEBIAN/control"
+          dpkg-deb --root-owner-group -b "$D" "$WORK/out/mochy_${VER}_aarch64.deb" || dpkg-deb -b "$D" "$WORK/out/mochy_${VER}_aarch64.deb"
+          cp "$WORK/out/mochy_${VER}_aarch64.deb" "$WORK/out/mochy-aarch64.deb"
+          echo "Depends: $DEPS"
           FIM_DO_BUILD
           cat > work/mochy.sh <<'FIM'
           #!/data/data/com.termux/files/usr/bin/bash
-          pulseaudio --start --exit-idle-time=-1 --load="module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1"
+          [ -n "${PULSE_SERVER:-}" ] || pulseaudio --start --exit-idle-time=-1 --load="module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1"
           export FONTCONFIG_FILE="$PREFIX/etc/fonts/fonts.conf"
           [ -f "$PREFIX/etc/asound.conf" ] || printf 'pcm.!default { type pulse }\nctl.!default { type pulse }\n' > "$PREFIX/etc/asound.conf"
           L="$PREFIX/lib"
@@ -99,27 +169,20 @@ jobs:
           chmod -R a+rwX work
           docker run --rm --privileged -v "$PWD/work:/work" termux/termux-docker:aarch64 bash /work/build.sh
 
-      - name: Coletar log
+      - name: Coletar
         if: always()
         run: |
           sudo chown -R "$USER" work || true
           mkdir -p out
           cp work/build.log out/build.log 2>/dev/null || true
           (sed -n '/=== ERROS ===/,$p' out/build.log; echo ---; tail -40 out/build.log) > out/erros.txt 2>/dev/null || true
-
-      - name: Empacotar
-        run: |
-          cp work/mochy.sh work/out/
-          chmod +x work/out/*
-          tar -C work/out -czf mochy-termux.tar.gz mochy-native mochy.sh
+          cp work/out/*.deb out/ 2>/dev/null || true
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: mochy-termux
-          path: |
-            mochy-termux.tar.gz
-            out/
+          path: out/
 
       - name: Release
         if: always()
@@ -129,7 +192,7 @@ jobs:
         run: |
           gh release delete log -y --cleanup-tag || true
           gh release create log out/erros.txt --title log --notes log --prerelease || true
-          if [ -f mochy-termux.tar.gz ]; then
+          if [ -f out/mochy-aarch64.deb ]; then
             gh release delete latest -y --cleanup-tag || true
-            gh release create latest mochy-termux.tar.gz --title "Mochy (Termux aarch64)" --notes "build automatico"
+            gh release create latest out/*.deb --title "Mochy (Termux aarch64)" --notes "build automatico"
           fi
