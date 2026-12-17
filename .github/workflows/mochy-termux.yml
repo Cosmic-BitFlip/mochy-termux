@@ -60,6 +60,21 @@ jobs:
                            power_preference: attempt.power,
                            force_fallback_adapter: attempt.fallback,
           FIM_PATCH
+          cat > work/touch.patch <<'FIM_TOUCH'
+          diff -ruN a/src/ui/mod.rs b/src/ui/mod.rs
+          --- a/src/ui/mod.rs
+          +++ b/src/ui/mod.rs
+          @@ -372,7 +372,8 @@
+           
+               // focus, selection edits and enter for a one line text field, giving back whether it changed and whether it was submitted
+               pub fn edit_text(&mut self, id: Id, value: &mut String, max_len: usize, digits_only: bool) -> (bool, bool) {
+          -        if self.active == Some(id) && self.input.pressed {
+          +        // a tap presses and releases inside one frame, so `active` is already gone: a click focuses the field too
+          +        if (self.active == Some(id) && self.input.pressed) || self.clicked == Some(id) {
+                       self.focused = Some(id);
+                       self.selected_text = None;
+                   }
+          FIM_TOUCH
           cat > work/build.sh <<'FIM_DO_BUILD'
           set -eo pipefail
           WORK=/work
@@ -71,6 +86,7 @@ jobs:
 
           # entrega o display handle da janela ao wgpu (sem isso o EGL cai no surfaceless e rejeita a GPU)
           patch -p1 < "$WORK/display.patch"
+          patch -p1 < "$WORK/touch.patch"
 
           # liga o backend OpenGL ES do wgpu (o Vulkan do Termux nao tem driver de GPU)
           sed -i 's/"vulkan", "dx12"\]/"vulkan", "dx12", "gles"]/' Cargo.toml
