@@ -154,6 +154,8 @@ jobs:
           cp target/release/mochy-native "$D$P/libexec/mochy/mochy-native"
           sed 's#^exec .*#exec "$PREFIX/libexec/mochy/mochy-native" "$@"#' "$WORK/mochy.sh" > "$D$P/bin/mochy"
           cp assets/app-icons/icon.png "$D$P/share/pixmaps/mochy.png"
+          mkdir -p "$D$P/share/icons/hicolor/512x512/apps"
+          cp assets/app-icons/icon.png "$D$P/share/icons/hicolor/512x512/apps/mochy.png"
           printf '[Desktop Entry]\nType=Application\nName=Mochy\nComment=Music player\nExec=mochy\nIcon=mochy\nCategories=AudioVideo;Audio;Player;\n' > "$D$P/share/applications/mochy.desktop"
           chmod 755 "$D$P/bin/mochy" "$D$P/libexec/mochy/mochy-native"
           DEPS=""
